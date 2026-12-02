@@ -11,6 +11,15 @@ import temp_dependent_pl_proccessing.visualisations_pymc as viz
 
 import inspect
 from temp_dependent_pl_proccessing.NUTS_sampler import DEFAULT_PRIORS   
+from temp_dependent_pl_proccessing.pl_physics import peak_profiles
+
+from temp_dependent_pl_proccessing.pl_physics import (
+    OPTIONAL_PARAM_NAMES,
+    PARAM_NAMES,
+    compute_e_min_mev,
+    compute_t_ref,
+    model_components,
+)
 
 
 
@@ -129,6 +138,77 @@ def main(
         spectra[f"energy_ev_{i}"] = np.asarray(d["energy_ev"])
         spectra[f"intensity_{i}"] = np.asarray(d["intensity"])
     np.savez(out_path / "fitted_spectra.npz", **spectra)
+
+    #######################################################################################
+    import pandas as pd
+
+    temps = spectra["temperatures"]
+    idx = int(np.argmin(np.abs(temps - 75.0)))
+    target_T = float(temps[idx])
+    e_ev = spectra[f"energy_ev_{idx}"]
+    y_obs = spectra[f"intensity_{idx}"]
+
+    # Exact reference values used inside build_pl_pymc_model
+    t_ref = compute_t_ref(series)
+    e_min_mev = compute_e_min_mev(series)
+
+    post = idata.posterior.stack(sample=("chain", "draw"))
+    n_samples = post.sizes["sample"]
+    rng = np.random.default_rng(42)
+    draw_indices = rng.choice(n_samples, size=min(500, n_samples), replace=False)
+
+    param_keys = [k for k in list(PARAM_NAMES) + list(OPTIONAL_PARAM_NAMES) if k in post]
+    has_bg = "baseline" in post
+
+    peak_curves, bg_curves, total_curves = [], [], []
+    for s in draw_indices:
+        params_s = {k: post[k].values[..., s] for k in param_keys}
+
+        if has_bg:
+            base_s = float(post["baseline"].isel(spectrum=idx).values[s])
+            amp_s = (
+                float(post["bg_amp"].isel(spectrum=idx).values[s])
+                if "spectrum" in post["bg_amp"].dims
+                else float(post["bg_amp"].values[s])
+            )
+            decay_s = float(post["bg_decay"].values[s])
+        else:
+            base_s, amp_s, decay_s = 0.0, 0.0, None
+
+        comps_s, total_s = model_components(
+            params=params_s,
+            temperature=target_T,
+            energy_ev=e_ev,
+            t_ref=t_ref,
+            baseline=base_s,
+            bg_amp=amp_s,
+            bg_decay=decay_s,
+            e_min_mev=e_min_mev,
+        )
+        # model_components returns total = sum(comps) + bg, so bg = total - sum(comps)
+        bg_s = total_s - np.sum(comps_s, axis=1)
+
+        peak_curves.append(comps_s)
+        bg_curves.append(bg_s)
+        total_curves.append(total_s)
+
+    peaks_med = np.median(peak_curves, axis=0)   # (N, n_peaks)
+    bg_med = np.median(bg_curves, axis=0)        # (N,)
+    total_med = np.median(total_curves, axis=0)  # (N,)
+
+    export_cols = {
+        "energy_ev": e_ev,
+        "observed_intensity": y_obs,
+        "total_fit": total_med,
+        "background": bg_med,
+    }
+    for p in range(peaks_med.shape[1]):
+        export_cols[f"peak_{p + 1}"] = peaks_med[:, p]
+
+    csv_path = out_path / f"fitted_spectrum_{int(round(target_T))}K.csv"
+    pd.DataFrame(export_cols).to_csv(csv_path, index=False)
+    logger.info(f"Saved decomposed {target_T:g} K spectrum to: {csv_path.resolve()}")
+    #################################################################################
 
     # Convergence & HMC Diagnostic Validation
     logger.info("Running MCMC convergence & sampler health checks...")
