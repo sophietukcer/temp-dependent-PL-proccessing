@@ -12,6 +12,8 @@ import temp_dependent_pl_proccessing.visualisations_pymc as viz
 import inspect
 from temp_dependent_pl_proccessing.NUTS_sampler import DEFAULT_PRIORS
 
+from temp_dependent_pl_proccessing.pl_physics import peak_profiles
+
 
 # Physical parameters reported in the convergence summary and plots.
 TARGET_PARAMS = [
@@ -123,6 +125,73 @@ def main(
         spectra[f"intensity_{i}"] = np.asarray(d["intensity"])
     np.savez(out_path / "fitted_spectra.npz", **spectra)
 
+    ##################################################################
+    import pandas as pd
+
+    # Find index matching 75 K (or closest temperature)
+    temps = spectra["temperatures"]
+    idx = int(np.argmin(np.abs(temps - 75.0)))
+    target_T = temps[idx]
+    e_ev = spectra[f"energy_ev_{idx}"]
+    e_col = e_ev[:, None] * 1e3  # (N, 1) in meV, matching your model
+    y_obs = spectra[f"intensity_{idx}"]
+
+    # Flatten (chain, draw) -> sample
+    post = idata.posterior.stack(sample=("chain", "draw"))
+    n_samples = post.sizes["sample"]
+
+    # Subsample up to 500 draws for fast posterior predictive median evaluation
+    rng = np.random.default_rng(42)
+    draw_indices = rng.choice(n_samples, size=min(500, n_samples), replace=False)
+
+    e_centre_draws = post["e_centre"].isel(spectrum=idx).values  # (peak, sample)
+    fwhm_draws = post["fwhm"].isel(spectrum=idx).values          # (peak, sample)
+    area_draws = post["area"].isel(spectrum=idx).values          # (peak, sample)
+    has_eta = "eta" in post
+    has_bg = "baseline" in post
+
+    peak_curves = []
+    bg_curves = []
+    total_curves = []
+
+    for s in draw_indices:
+        eta_s = post["eta"].values[:, s] if has_eta else None
+        profiles_s = peak_profiles(
+            e_col,
+            e_centre_draws[:, s],
+            fwhm_draws[:, s],
+            area_draws[:, s],
+            np.exp,
+            eta=eta_s,
+        )  # shape: (N, n_peaks)
+
+        bg_s = float(post["baseline"].isel(spectrum=idx).values[s]) if has_bg else 0.0
+        total_s = np.sum(profiles_s, axis=1) + bg_s
+
+        peak_curves.append(profiles_s)
+        bg_curves.append(bg_s)
+        total_curves.append(total_s)
+
+    # Posterior predictive medians across draws
+    peaks_med = np.median(peak_curves, axis=0)      # (N, n_peaks)
+    total_med = np.median(total_curves, axis=0)     # (N,)
+    bg_med = np.full_like(e_ev, np.median(bg_curves))
+
+    export_cols = {
+        "energy_ev": e_ev,
+        "observed_intensity": y_obs,
+        "total_fit": total_med,
+        "background": bg_med,
+    }
+    for p in range(peaks_med.shape[1]):
+        export_cols[f"peak_{p + 1}"] = peaks_med[:, p]
+
+    pd.DataFrame(export_cols).to_csv(
+        out_path / f"fitted_spectrum_{int(round(target_T))}K.csv",
+        index=False,
+    )
+    ##############################################
+
     # Convergence & HMC Diagnostic Validation
     logger.info("Running MCMC convergence & sampler health checks...")
 
@@ -210,16 +279,15 @@ def main(
 
 
 if __name__ == "__main__":
-    SAMPLES_DIR = r"G:\My Drive\Data\temp dependent PL\26-10-13_ST072_FPEA_BA_n=4\26-10-14_ST072_15_BA_n=4\tests"
+    SAMPLES_DIR = r"E:\My Drive\Data\temp dependent PL\26-10-13_ST072_FPEA_BA_n=4\26-10-14_ST072_15_BA_n=4\tests"
     BACKGROUND_FILE = Path(SAMPLES_DIR) / "bg_laser_on_0_4ns_480_766nm_50uW_294K_3rd_spot_3000gain_0.5s_100acc_2772t0_next_day.asc"
     CALIBRATION_FILE = Path(SAMPLES_DIR) / "iCCD_355_correction.csv"
 
-    # Initial peak centres (eV), ascending; the number of peaks follows this list.
+    # Estimated peak centres (eV), ascending; the number of peaks follows this list.
     ABSORPTION_PEAKS = [1.730, 1.775, 1.937, 2.022]
 
     # Prior overrides (None = DEFAULT_PRIORS in NUTS_sampler.py).
-    # Note: Peaks 1 & 2 are separated by 45 meV, so e_ref_bound is kept at 15 meV on those two
-    # to prevent interval overlap and label switching between heavily convoluted peaks.
+    
     PRIORS = {
         "e_ref_sigma":        [6.0, 6.0, 8.0, 8.0],        # meV
         "e_ref_bound":        [15.0, 15.0, 20.0, 20.0],    # meV (disjoint intervals)
@@ -235,11 +303,10 @@ if __name__ == "__main__":
         "baseline_sigma":     0.003,
     }
 
-    # LINESHAPE = "pseudo_voigt"
-    LINESHAPE = "gaussian"
+    LINESHAPE = "pseudo_voigt"
+    # LINESHAPE = "gaussian"
+    # NEXT TRY PSEUDO-VOIGT, AND SUBSETTING TEMPS TO AVOID PHASE TRANSITIONS
 
-    # Fit only the lowest-temperature spectrum first to validate the 4-peak decomposition,
-    # e.g. TEMPERATURE_SUBSET = [100]. None = fit all temperatures.
     TEMPERATURE_SUBSET = None
 
     main(samples_dir=SAMPLES_DIR,
