@@ -279,7 +279,7 @@ def main(
 
 
 if __name__ == "__main__":
-    SAMPLES_DIR = r"E:\My Drive\Data\temp dependent PL\26-10-13_ST072_FPEA_BA_n=4\26-10-14_ST072_15_BA_n=4\tests"
+    SAMPLES_DIR = r"G:\My Drive\Data\temp dependent PL\26-10-13_ST072_FPEA_BA_n=4\26-10-14_ST072_15_BA_n=4\tests"
     BACKGROUND_FILE = Path(SAMPLES_DIR) / "bg_laser_on_0_4ns_480_766nm_50uW_294K_3rd_spot_3000gain_0.5s_100acc_2772t0_next_day.asc"
     CALIBRATION_FILE = Path(SAMPLES_DIR) / "iCCD_355_correction.csv"
 
@@ -303,11 +303,12 @@ if __name__ == "__main__":
         "baseline_sigma":     0.003,
     }
 
-    LINESHAPE = "pseudo_voigt"
-    # LINESHAPE = "gaussian"
+    # LINESHAPE = "pseudo_voigt"
+    LINESHAPE = "gaussian"
     # NEXT TRY PSEUDO-VOIGT, AND SUBSETTING TEMPS TO AVOID PHASE TRANSITIONS
 
-    TEMPERATURE_SUBSET = None
+    # TEMPERATURE_SUBSET = [100, 125, 150, 175]
+    TEMPERATURE_SUBSET = [200, 225, 250, 294]
 
     main(samples_dir=SAMPLES_DIR,
          bckg_file=BACKGROUND_FILE,
