@@ -130,7 +130,9 @@ def main(
 
     # Find index matching 75 K (or closest temperature)
     temps = spectra["temperatures"]
-    idx = int(np.argmin(np.abs(temps - 75.0)))
+    # idx = int(np.argmin(np.abs(temps - 75.0)))
+    idx = int(np.argmin(np.abs(temps - 294.0)))
+
     target_T = temps[idx]
     e_ev = spectra[f"energy_ev_{idx}"]
     e_col = e_ev[:, None] * 1e3  # (N, 1) in meV, matching your model
@@ -190,6 +192,92 @@ def main(
         out_path / f"fitted_spectrum_{int(round(target_T))}K.csv",
         index=False,
     )
+
+    # =========================================================================
+    # NLLS vs. BAYESIAN COMPARISON CSV EXPORT (FOR ORIGINLAB)
+    # =========================================================================
+    from scipy.optimize import curve_fit
+
+    n_peaks = len(absorption_peaks)
+    use_eta = (lineshape == "pseudo_voigt")
+
+    # 1. Define single-spectrum NLLS forward model matching pl_physics.py
+    def nlls_single_spectrum(e_mev_flat, *theta):
+        e_c = np.asarray(theta[0:n_peaks])
+        fwhm_v = np.asarray(theta[n_peaks : 2 * n_peaks])
+        area_v = np.asarray(theta[2 * n_peaks : 3 * n_peaks])
+        offset = 3 * n_peaks
+        eta_v = np.asarray(theta[offset : offset + n_peaks]) if use_eta else None
+        if use_eta:
+            offset += n_peaks
+        bg_v = theta[offset] if fit_baseline else 0.0
+
+        comps = peak_profiles(e_mev_flat[:, None], e_c, fwhm_v, area_v, np.exp, eta=eta_v)
+        return np.sum(comps, axis=1) + bg_v
+
+    # 2. Initialize NLLS from posterior medians & set physical bounds
+    p0_e = np.median(e_centre_draws, axis=1)
+    p0_fwhm = np.median(fwhm_draws, axis=1)
+    p0_area = np.median(area_draws, axis=1)
+
+    p0 = list(p0_e) + list(p0_fwhm) + list(p0_area)
+    lb = list(p0_e - 25.0) + [1.0] * n_peaks + [0.0] * n_peaks
+    ub = list(p0_e + 25.0) + [500.0] * n_peaks + [np.inf] * n_peaks
+
+    if use_eta:
+        p0_eta = np.median(post["eta"].values, axis=1)
+        p0 += list(p0_eta)
+        lb += [0.0] * n_peaks
+        ub += [1.0] * n_peaks
+    if fit_baseline:
+        p0.append(float(np.median(bg_curves)))
+        lb.append(-0.1)
+        ub.append(0.1)
+
+    # 3. Run NLLS fit & extract covariance uncertainties
+    popt, pcov = curve_fit(
+        nlls_single_spectrum,
+        e_ev * 1e3,
+        y_obs,
+        p0=p0,
+        bounds=(lb, ub),
+        maxfev=20000,
+    )
+    perr = np.sqrt(np.diag(pcov))
+
+    # 4. Export flattened Bayesian posterior draws (all chains x draws) for this spectrum
+    bayes_cols = {}
+    for p in range(n_peaks):
+        bayes_cols[f"Bayes_E_centre_P{p+1}_meV"] = e_centre_draws[p, :]
+        bayes_cols[f"Bayes_FWHM_P{p+1}_meV"] = fwhm_draws[p, :]
+        bayes_cols[f"Bayes_Area_P{p+1}"] = area_draws[p, :]
+        if use_eta:
+            bayes_cols[f"Bayes_Eta_P{p+1}"] = post["eta"].values[p, :]
+
+    pd.DataFrame(bayes_cols).to_csv(
+        out_path / f"comparison_bayes_draws_{int(round(target_T))}K.csv",
+        index=False,
+    )
+
+    # 5. Export NLLS point estimates & 1-sigma Hessian errors
+    nlls_cols = {}
+    for p in range(n_peaks):
+        nlls_cols[f"NLLS_E_centre_P{p+1}_meV"] = [popt[p]]
+        nlls_cols[f"NLLS_E_centre_P{p+1}_err"] = [perr[p]]
+        nlls_cols[f"NLLS_FWHM_P{p+1}_meV"] = [popt[n_peaks + p]]
+        nlls_cols[f"NLLS_FWHM_P{p+1}_err"] = [perr[n_peaks + p]]
+        nlls_cols[f"NLLS_Area_P{p+1}"] = [popt[2 * n_peaks + p]]
+        nlls_cols[f"NLLS_Area_P{p+1}_err"] = [perr[2 * n_peaks + p]]
+        if use_eta:
+            idx_eta = 3 * n_peaks + p
+            nlls_cols[f"NLLS_Eta_P{p+1}"] = [popt[idx_eta]]
+            nlls_cols[f"NLLS_Eta_P{p+1}_err"] = [perr[idx_eta]]
+
+    pd.DataFrame(nlls_cols).to_csv(
+        out_path / f"comparison_nlls_fit_{int(round(target_T))}K.csv",
+        index=False,
+    )
+    logger.info(f"Exported NLLS vs. Bayesian comparison CSVs for {target_T:g} K.")
     ##############################################
 
     # Convergence & HMC Diagnostic Validation
@@ -279,7 +367,7 @@ def main(
 
 
 if __name__ == "__main__":
-    SAMPLES_DIR = r"G:\My Drive\Data\temp dependent PL\26-10-13_ST072_FPEA_BA_n=4\26-10-14_ST072_15_BA_n=4\tests"
+    SAMPLES_DIR = r"E:\My Drive\Data\temp dependent PL\26-10-13_ST072_FPEA_BA_n=4\26-10-14_ST072_15_BA_n=4\tests"
     BACKGROUND_FILE = Path(SAMPLES_DIR) / "bg_laser_on_0_4ns_480_766nm_50uW_294K_3rd_spot_3000gain_0.5s_100acc_2772t0_next_day.asc"
     CALIBRATION_FILE = Path(SAMPLES_DIR) / "iCCD_355_correction.csv"
 
